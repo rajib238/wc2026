@@ -1,43 +1,26 @@
 const express = require('express');
 const bodyParser = require('body-parser');
-const sqlite3 = require('sqlite3').verbose();
 const session = require('express-session');
 const bcrypt = require('bcryptjs');
-const fs = require('fs');
-const path = require('path');
+const { Pool } = require('pg');
 
 const app = express();
 
-// Use /data/game.db on Render, fallback to local file
-const DB_PATH = process.env.RENDER ? '/data/game.db' : path.join(__dirname, 'game.db');
-const db = new sqlite3.Database(DB_PATH);
+// PostgreSQL connection (Render provides DATABASE_URL)
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
 
-// Promisified helpers
-function run(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
-      if (err) reject(err);
-      else resolve(this);
-    });
-  });
+// Helpers
+async function query(sql, params = []) {
+  const result = await pool.query(sql, params);
+  return result.rows;
 }
 
-function get(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
-      if (err) reject(err);
-      else resolve(row);
-    });
-  });
-}
-
-function all(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows);
-    });
-  });
+async function queryOne(sql, params = []) {
+  const result = await pool.query(sql, params);
+  return result.rows[0];
 }
 
 // Middleware
@@ -48,7 +31,6 @@ app.use(session({
   saveUninitialized: false
 }));
 
-// Mobile-friendly base styles
 const baseStyles = `
   <style>
     body { font-family: system-ui, sans-serif; margin: 10px; max-width: 900px; }
@@ -66,110 +48,6 @@ const baseStyles = `
   </style>
 `;
 
-// ----------------------
-// DATABASE SETUP
-// ----------------------
-async function initDb() {
-  await run(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      email TEXT UNIQUE,
-      password_hash TEXT
-    )
-  `);
-
-  await run(`
-    CREATE TABLE IF NOT EXISTS matches (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      home_team TEXT NOT NULL,
-      away_team TEXT NOT NULL,
-      kickoff_time TEXT NOT NULL,
-      stage TEXT NOT NULL,
-      group_name TEXT,
-      final_home_score INTEGER,
-      final_away_score INTEGER
-    )
-  `);
-
-  await run(`
-    CREATE TABLE IF NOT EXISTS predictions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL,
-      match_id INTEGER NOT NULL,
-      predicted_home INTEGER NOT NULL,
-      predicted_away INTEGER NOT NULL,
-      points INTEGER DEFAULT 0,
-      UNIQUE(user_id, match_id)
-    )
-  `);
-
-  const userCountRow = await get(`SELECT COUNT(*) AS c FROM users`);
-  if (userCountRow.c === 0) {
-    const players = [
-      { name: 'Prabesh', email: 'prabeshsingh@gmail.com', password: 'pass123' },
-      { name: 'Gaurave', email: 'gaurav18np@gmail.com', password: 'pass123' },
-      { name: 'Rajib',   email: 'rajib238@gmail.com',   password: 'pass123' },
-      { name: 'Sandeep', email: 'shree1sandeep@gmail.com', password: 'pass123' },
-      { name: 'Shaymji', email: 'shyamjikc@gmail.com', password: 'pass123' },
-      { name: 'Subash',  email: 'srijal146@gmail.com',  password: 'pass123' }
-    ];
-
-    const insertSql = `INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)`;
-    for (const p of players) {
-      const hash = bcrypt.hashSync(p.password, 10);
-      await run(insertSql, [p.name, p.email, hash]);
-    }
-  }
-
-  const matchCountRow = await get(`SELECT COUNT(*) AS c FROM matches`);
-  if (matchCountRow.c === 0) {
-    const sqlPath = path.join(__dirname, 'group_matches.sql');
-    const sql = fs.readFileSync(sqlPath, 'utf8');
-    await run('BEGIN');
-    db.exec(sql, (err) => {
-      if (err) {
-        console.error('Error loading group_matches.sql:', err);
-        db.exec('ROLLBACK');
-      } else {
-        db.exec('COMMIT');
-      }
-    });
-  }
-}
-
-function resultType(h, a) {
-  if (h > a) return "H";
-  if (h < a) return "A";
-  return "D";
-}
-
-function scorePrediction(pred, match) {
-  if (match.final_home_score == null) return 0;
-
-  const ph = pred.predicted_home;
-  const pa = pred.predicted_away;
-  const rh = match.final_home_score;
-  const ra = match.final_away_score;
-
-  if (ph === rh && pa === ra) return 5;
-  if (resultType(ph, pa) === resultType(rh, ra)) return 3;
-  if ((ph - pa) === (rh - ra)) return 1;
-
-  return 0;
-}
-
-async function recalcPoints(matchId) {
-  const match = await get(`SELECT * FROM matches WHERE id = ?`, [matchId]);
-  if (!match || match.final_home_score == null) return;
-
-  const preds = await all(`SELECT * FROM predictions WHERE match_id = ?`, [matchId]);
-  for (const p of preds) {
-    const pts = scorePrediction(p, match);
-    await run(`UPDATE predictions SET points = ? WHERE id = ?`, [pts, p.id]);
-  }
-}
-
 function requireLogin(req, res, next) {
   if (!req.session.userId) return res.redirect('/login');
   next();
@@ -179,10 +57,9 @@ function requireLogin(req, res, next) {
 // ROUTES
 // ----------------------
 
-// Login page
 app.get('/login', (req, res) => {
   res.send(`
-    <html><head>${baseStyles}<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+    <html><head>${baseStyles}</head>
     <body>
       <h1>Login</h1>
       <form method="POST" action="/login">
@@ -194,10 +71,9 @@ app.get('/login', (req, res) => {
   `);
 });
 
-// Login handler
 app.post('/login', async (req, res) => {
   const { email, password } = req.body;
-  const user = await get(`SELECT * FROM users WHERE email = ?`, [email]);
+  const user = await queryOne(`SELECT * FROM users WHERE email = $1`, [email]);
 
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
     return res.send("Invalid email or password");
@@ -207,30 +83,25 @@ app.post('/login', async (req, res) => {
   res.redirect('/me/matches');
 });
 
-// Logout
 app.get('/logout', (req, res) => {
   req.session.destroy(() => res.redirect('/login'));
 });
 
-// Home
-app.get("/", (req, res) => {
-  res.redirect("/login");
-});
+app.get("/", (req, res) => res.redirect("/login"));
 
-// User match list
 app.get("/me/matches", requireLogin, async (req, res) => {
   const uid = req.session.userId;
-  const user = await get(`SELECT * FROM users WHERE id = ?`, [uid]);
+  const user = await queryOne(`SELECT * FROM users WHERE id = $1`, [uid]);
 
-  const matches = await all(`
+  const matches = await query(`
     SELECT m.*, p.predicted_home, p.predicted_away, p.points
     FROM matches m
-    LEFT JOIN predictions p ON p.match_id = m.id AND p.user_id = ?
+    LEFT JOIN predictions p ON p.match_id = m.id AND p.user_id = $1
     ORDER BY m.kickoff_time
   `, [uid]);
 
   res.send(`
-    <html><head>${baseStyles}<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+    <html><head>${baseStyles}</head>
     <body>
       <h1>${user.name} – Predictions</h1>
       <div class="nav">
@@ -259,40 +130,38 @@ app.get("/me/matches", requireLogin, async (req, res) => {
   `);
 });
 
-// Save prediction
 app.post("/me/match/:mid", requireLogin, async (req, res) => {
   const uid = req.session.userId;
   const { mid } = req.params;
   const ph = Number(req.body.ph);
   const pa = Number(req.body.pa);
 
-  const existing = await get(
-    `SELECT * FROM predictions WHERE user_id = ? AND match_id = ?`,
+  const existing = await queryOne(
+    `SELECT * FROM predictions WHERE user_id = $1 AND match_id = $2`,
     [uid, mid]
   );
 
   if (existing) {
-    await run(
-      `UPDATE predictions SET predicted_home = ?, predicted_away = ? WHERE id = ?`,
+    await query(
+      `UPDATE predictions SET predicted_home = $1, predicted_away = $2 WHERE id = $3`,
       [ph, pa, existing.id]
     );
   } else {
-    await run(
-      `INSERT INTO predictions (user_id, match_id, predicted_home, predicted_away) VALUES (?, ?, ?, ?)`,
+    await query(
+      `INSERT INTO predictions (user_id, match_id, predicted_home, predicted_away)
+       VALUES ($1, $2, $3, $4)`,
       [uid, mid, ph, pa]
     );
   }
 
-  await recalcPoints(mid);
   res.redirect("/me/matches");
 });
 
-// Admin match list
 app.get("/admin/matches", requireLogin, async (req, res) => {
-  const matches = await all(`SELECT * FROM matches ORDER BY kickoff_time`);
+  const matches = await query(`SELECT * FROM matches ORDER BY kickoff_time`);
 
   res.send(`
-    <html><head>${baseStyles}<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+    <html><head>${baseStyles}</head>
     <body>
       <h1>Admin – Enter Results</h1>
       <a href="/me/matches">Back</a>
@@ -316,24 +185,21 @@ app.get("/admin/matches", requireLogin, async (req, res) => {
   `);
 });
 
-// Save final score
 app.post("/admin/match/:mid", requireLogin, async (req, res) => {
   const { mid } = req.params;
   const fh = Number(req.body.fh);
   const fa = Number(req.body.fa);
 
-  await run(
-    `UPDATE matches SET final_home_score = ?, final_away_score = ? WHERE id = ?`,
+  await query(
+    `UPDATE matches SET final_home_score = $1, final_away_score = $2 WHERE id = $3`,
     [fh, fa, mid]
   );
 
-  await recalcPoints(mid);
   res.redirect("/admin/matches");
 });
 
-// Leaderboard
 app.get("/leaderboard", requireLogin, async (req, res) => {
-  const rows = await all(`
+  const rows = await query(`
     SELECT u.name, COALESCE(SUM(p.points), 0) AS total
     FROM users u
     LEFT JOIN predictions p ON p.user_id = u.id
@@ -342,7 +208,7 @@ app.get("/leaderboard", requireLogin, async (req, res) => {
   `);
 
   res.send(`
-    <html><head>${baseStyles}<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+    <html><head>${baseStyles}</head>
     <body>
       <h1>Leaderboard</h1>
       <a href="/me/matches">Back</a>
@@ -360,11 +226,5 @@ app.get("/leaderboard", requireLogin, async (req, res) => {
   `);
 });
 
-// Start server after DB init
-initDb().then(() => {
-  const port = process.env.PORT || 3000;
-  app.listen(port, () => console.log(`Running at http://localhost:${port}`));
-}).catch(err => {
-  console.error('DB init error:', err);
-  process.exit(1);
-});
+const port = process.env.PORT || 3000;
+app.listen(port, () => console.log(`Running on port ${port}`));
